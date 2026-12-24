@@ -1,21 +1,38 @@
-"""Time-series decomposition detector using additive seasonal decomposition."""
+"""Time-series decomposition detector supporting modern robust STL and classical TSD.
+
+Upgrades over Mahboubi et al. (2025, Sec. 5.5):
+* ``decomposition="stl"`` (default): Seasonal-Trend decomposition using Loess
+  (``STL(..., robust=True)``) resists adversarial noise/outlier injection and
+  preserves boundary points without NaN truncation. ``"classical"`` retains
+  ``seasonal_decompose`` for direct comparison with the paper.
+* ``period="auto"``: estimates the dominant cycle automatically via
+  autocorrelation (ACF) peak search instead of requiring a hard-coded period.
+* ``scoring_mode="regularized"`` (default): robust MAD z-score combined with
+  residual scale regularity ``1 / (1 + std(R) / |level|)``. ``"paper"``
+  reproduces Eq. 2 (``(d - n_a) / d`` with mean/std z-score).
+"""
 
 import math
 import numbers
 from datetime import datetime, timezone
 
 import numpy as np
-from statsmodels.tsa.seasonal import seasonal_decompose
+from statsmodels.tsa.seasonal import STL, seasonal_decompose
 
 
 DEFAULT_CONFIG = {
     "min_events": 5,
     "mode": "event",
+    "decomposition": "stl",
     "period": 6,
+    "max_auto_period": 12,
     "bin_size_seconds": 10,
     "clock_period_seconds": 60,
     "clock_aggregation": "sum",
     "z_threshold": 3.0,
+    "scoring_mode": "regularized",
+    "max_observations": 1024,
+    "features": ["time_deltas", "bytes_sent"],
 }
 
 
@@ -38,7 +55,17 @@ def _tsd_config(config=None):
         raise ValueError("TSD mode must be 'event' or 'clock'.")
     merged["mode"] = mode
 
-    for key in ("min_events", "period", "bin_size_seconds", "clock_period_seconds"):
+    if merged["decomposition"] not in ("stl", "classical"):
+        raise ValueError("TSD decomposition must be 'stl' or 'classical'.")
+    if merged["scoring_mode"] not in ("regularized", "paper"):
+        raise ValueError("TSD scoring_mode must be 'regularized' or 'paper'.")
+
+    period_val = merged["period"]
+    if period_val != "auto":
+        if isinstance(period_val, bool) or not isinstance(period_val, int) or period_val < 2:
+            raise ValueError("TSD period must be 'auto' or an integer >= 2.")
+
+    for key in ("min_events", "max_auto_period", "bin_size_seconds", "clock_period_seconds"):
         if key in values and (isinstance(values[key], bool) or not isinstance(values[key], int)):
             raise ValueError(f"TSD {key} must be an integer.")
     if isinstance(merged["z_threshold"], bool) or not isinstance(merged["z_threshold"], numbers.Real):
@@ -47,12 +74,16 @@ def _tsd_config(config=None):
         raise ValueError("TSD z_threshold must be positive.")
     if merged["min_events"] < 2:
         raise ValueError("TSD min_events must be an integer >= 2.")
+    if merged["max_auto_period"] < 2:
+        raise ValueError("TSD max_auto_period must be an integer >= 2.")
     if merged["bin_size_seconds"] <= 0:
         raise ValueError("TSD bin_size_seconds must be positive.")
     if merged["clock_period_seconds"] <= 0:
         raise ValueError("TSD clock_period_seconds must be positive.")
     if merged["clock_aggregation"] not in ("count", "sum"):
         raise ValueError("TSD clock_aggregation must be 'count' or 'sum'.")
+    if not isinstance(merged["features"], list) or not merged["features"]:
+        raise ValueError("TSD features must be a nonempty list.")
     return merged
 
 
@@ -82,20 +113,7 @@ def _clock_series(flow, feature_name, settings):
     bin_count = int(math.floor(duration / bin_seconds)) + 1
     series = np.zeros(bin_count, dtype=float)
 
-    if feature_name == "bytes_sent":
-        values = flow.get("bytes_sent")
-        if not isinstance(values, list) or len(values) != len(stamps):
-            return None, "bytes_sent_clock_length_mismatch"
-        if any(isinstance(x, bool) or not isinstance(x, numbers.Real)
-               or not math.isfinite(float(x)) or float(x) < 0 for x in values):
-            return None, "bytes_sent_invalid_values"
-        for stamp, value in zip(stamps, values):
-            index = int(math.floor((stamp - start).total_seconds() / bin_seconds))
-            if settings["clock_aggregation"] == "sum":
-                series[index] += float(value)
-            else:
-                series[index] += 1.0
-    else:
+    if feature_name == "time_deltas":
         deltas = flow.get("time_deltas")
         if not isinstance(deltas, list):
             return None, "time_deltas_missing"
@@ -107,39 +125,84 @@ def _clock_series(flow, feature_name, settings):
         for stamp, value in zip(stamps[1:], deltas):
             index = int(math.floor((stamp - start).total_seconds() / bin_seconds))
             series[index] += float(value)
+    else:
+        values = flow.get(feature_name)
+        if not isinstance(values, list) or len(values) != len(stamps):
+            return None, f"{feature_name}_clock_length_mismatch"
+        if any(isinstance(x, bool) or not isinstance(x, numbers.Real)
+               or not math.isfinite(float(x)) or float(x) < 0 for x in values):
+            return None, f"{feature_name}_invalid_values"
+        for stamp, value in zip(stamps, values):
+            index = int(math.floor((stamp - start).total_seconds() / bin_seconds))
+            if settings["clock_aggregation"] == "sum":
+                series[index] += float(value)
+            else:
+                series[index] += 1.0
 
     return series, ""
 
 
-def _decompose(values, period):
-    result = seasonal_decompose(
-        np.asarray(values, dtype=float),
-        model="additive",
-        period=period,
-        extrapolate_trend=0,
-    )
-    residual = np.asarray(result.resid, dtype=float)
-    valid = residual[~np.isnan(residual)]
-    return valid
+def estimate_period(values, max_period=12, default_period=6):
+    """Estimate fundamental cycle lag via outlier-robust autocorrelation (ACF)."""
+    arr = np.asarray(values, dtype=float)
+    n = arr.size
+    upper = min(max_period, n // 2)
+    if upper < 2:
+        return None
+    # Winsorise extreme spikes so sporadic outliers do not swamp ACF peaks.
+    low, high = np.percentile(arr, [5.0, 95.0])
+    if high - low <= 1e-12:
+        return min(default_period, upper)
+    clipped = np.clip(arr, low, high)
+    centered = clipped - np.mean(clipped)
+    var = float(np.dot(centered, centered))
+    if var <= 1e-18:
+        return min(default_period, upper)
+
+    acfs = []
+    for lag in range(2, upper + 1):
+        # Normalise by overlapping sample count so shorter lags are not biased
+        acf = float(np.dot(centered[:-lag], centered[lag:]) / (var * (n - lag) / n))
+        acfs.append((lag, acf))
+
+    max_acf = max(val for _, val in acfs)
+    if max_acf <= 0.15:
+        return min(default_period, upper)
+    # Pick the smallest fundamental lag reaching >= 92% of the peak ACF.
+    for lag, val in acfs:
+        if val >= 0.92 * max_acf:
+            return lag
+    return min(default_period, upper)
 
 
-def score_residual(residual, z_threshold=3.0, level=None):
+def _decompose(values, period, method="stl"):
+    arr = np.asarray(values, dtype=float)
+    if method == "stl" and period >= 2 and arr.size >= 2 * period:
+        # Robust Loess decomposition resists outlier distortion and avoids edge NaNs.
+        stl = STL(arr, period=period, robust=True).fit()
+        residual = np.asarray(stl.resid, dtype=float)
+    else:
+        result = seasonal_decompose(
+            arr,
+            model="additive",
+            period=period,
+            extrapolate_trend=0,
+        )
+        residual = np.asarray(result.resid, dtype=float)
+    return residual[np.isfinite(residual)]
+
+
+def score_residual(residual, z_threshold=3.0, level=None, scoring_mode="regularized"):
     """Score a decomposition residual; higher = more beaconing-like.
 
-    ``score = (1 - n_a / d) * 1 / (1 + std(R) / |level|)``
-
-    * ``n_a`` counts residuals with robust z-score above ``z_threshold``,
-      where z uses the median and 1.4826 * MAD (falls back to the standard
-      deviation when MAD is 0). This term flags isolated anomalies.
-    * ``std(R) / |level|`` is the residual size relative to the series level
-      (mean of the observed values). This term carries the regularity signal.
-
-    The previous score used only ``1 - n_a / d`` with z normalised by the
-    residual's *own* standard deviation. That is scale-free: any roughly
-    symmetric noise gives n_a / d of about 0.3 %, so regular, jittered and
-    random traffic all scored about 1.0. When ``level`` is None (raw residual
-    input) only the anomaly term is used.
+    * ``scoring_mode="regularized"`` (default):
+      ``score = (1 - n_a / d) * 1 / (1 + std(R) / |level|)`` using robust MAD
+      z-scores for ``n_a``.
+    * ``scoring_mode="paper"`` (Mahboubi et al., 2025, Eq. 2):
+      ``score = (d - n_a) / d`` using standard mean/std z-scores.
     """
+    if scoring_mode not in ("regularized", "paper"):
+        raise ValueError("scoring_mode must be 'regularized' or 'paper'.")
     residual = np.asarray(residual, dtype=float)
     residual = residual[np.isfinite(residual)]
     d = residual.size
@@ -150,6 +213,13 @@ def score_residual(residual, z_threshold=3.0, level=None):
     reference = abs(float(level)) if level is not None else 0.0
     if std_r <= 1e-9 * max(reference, 1.0):
         return 1.0, d, ""
+
+    if scoring_mode == "paper":
+        center = float(np.mean(residual))
+        sigma = std_r
+        z_scores = (residual - center) / sigma
+        n_a = int(np.count_nonzero(np.abs(z_scores) > z_threshold))
+        return round((d - n_a) / d, 6), d, ""
 
     center = float(np.median(residual))
     sigma = 1.4826 * float(np.median(np.abs(residual - center)))
@@ -177,18 +247,19 @@ def score_flow(flow, config=None):
         raise ValueError("Flow is missing flow_id.")
 
     settings = _tsd_config(config)
-    period = settings["period"]
+    configured_period = settings["period"]
     if settings["mode"] == "clock":
-        period = max(
-            1,
+        configured_period = max(
+            2,
             int(round(settings["clock_period_seconds"] / settings["bin_size_seconds"])),
         )
 
     feature_scores = {}
     feature_details = {}
     skip_reasons = []
+    resolved_periods = {}
 
-    for feature_name in ("time_deltas", "bytes_sent"):
+    for feature_name in settings["features"]:
         if settings["mode"] == "clock":
             values, reason = _clock_series(flow, feature_name, settings)
         else:
@@ -203,6 +274,7 @@ def score_flow(flow, config=None):
                 values = np.asarray(values, dtype=float)
 
         d = 0
+        used_period = configured_period
         if reason:
             score = None
             skip_reason = reason
@@ -211,30 +283,45 @@ def score_flow(flow, config=None):
             skip_reason = f"{feature_name}_missing"
         else:
             values = np.asarray(values, dtype=float)
+            max_obs = settings["max_observations"]
+            if max_obs is not None and len(values) > max_obs:
+                values = values[:max_obs]
             d = len(values)
-            if d < 2 * period:
-                score = None
-                skip_reason = "insufficient_cycles"
-            else:
-                try:
-                    residual = _decompose(values, period)
-                    decompose_reason = ""
-                except (ValueError, FloatingPointError, np.linalg.LinAlgError):
-                    residual = np.asarray([], dtype=float)
-                    decompose_reason = "seasonal_decompose_failed"
-                if residual.size == 0:
+            if configured_period == "auto":
+                used_period = estimate_period(values, max_period=settings["max_auto_period"])
+                if used_period is None:
                     score = None
-                    skip_reason = decompose_reason or "insufficient_valid_residual"
+                    skip_reason = "insufficient_cycles"
                 else:
-                    score, d, skip_reason = score_residual(
-                        residual,
-                        settings["z_threshold"],
-                        level=float(np.mean(np.abs(values))),
-                    )
+                    resolved_periods[feature_name] = used_period
+            if used_period is not None:
+                if d < 2 * used_period:
+                    score = None
+                    skip_reason = "insufficient_cycles"
+                else:
+                    try:
+                        residual = _decompose(
+                            values, used_period, method=settings["decomposition"]
+                        )
+                        decompose_reason = ""
+                    except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                        residual = np.asarray([], dtype=float)
+                        decompose_reason = "seasonal_decompose_failed"
+                    if residual.size == 0:
+                        score = None
+                        skip_reason = decompose_reason or "insufficient_valid_residual"
+                    else:
+                        score, d, skip_reason = score_residual(
+                            residual,
+                            settings["z_threshold"],
+                            level=float(np.mean(np.abs(values))),
+                            scoring_mode=settings["scoring_mode"],
+                        )
 
         feature_scores[feature_name] = score
         feature_details[feature_name] = {
             "d": d,
+            "period": used_period,
             "status": "ok" if score is not None else "skipped",
             "skip_reason": skip_reason,
         }
@@ -262,10 +349,14 @@ def score_flow(flow, config=None):
         "feature_details": feature_details,
         "metadata": {
             "mode": settings["mode"],
-            "period": period,
+            "decomposition": settings["decomposition"],
+            "scoring_mode": settings["scoring_mode"],
+            "period": configured_period,
+            "resolved_periods": resolved_periods,
             "bin_size_seconds": settings["bin_size_seconds"],
             "clock_aggregation": settings["clock_aggregation"],
             "z_threshold": settings["z_threshold"],
+            "features": list(settings["features"]),
         },
     }
 

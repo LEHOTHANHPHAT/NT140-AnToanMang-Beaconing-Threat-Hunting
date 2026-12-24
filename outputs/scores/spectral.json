@@ -1,0 +1,81 @@
+{
+  "schema_version": "1.0",
+  "scores": [
+    {
+      "flow_id": "sample|192.168.1.10|192.168.1.20|80|tcp",
+      "method": "spectral_entropy_detector",
+      "event_count": 5,
+      "score": 0.987745,
+      "status": "ok",
+      "skip_reason": "",
+      "reason": "",
+      "feature_scores": {
+        "time_deltas": 0.987694,
+        "bytes_sent": 0.987796
+      },
+      "feature_details": {
+        "time_deltas": {
+          "d": 4,
+          "status": "ok",
+          "skip_reason": "",
+          "robust_regularity": 0.987694,
+          "spectral_concentration": 0.0,
+          "entropy_regularity": 0.25,
+          "lombscargle_peak": null,
+          "burstiness_factor": 1.0
+        },
+        "bytes_sent": {
+          "d": 5,
+          "status": "ok",
+          "skip_reason": "",
+          "robust_regularity": 0.987796,
+          "spectral_concentration": 0.0,
+          "entropy_regularity": 0.039036,
+          "lombscargle_peak": null,
+          "burstiness_factor": 1.0
+        }
+      },
+      "metadata": {
+        "top_k_harmonics": 2,
+        "use_lombscargle": true,
+        "features": [
+          "time_deltas",
+          "bytes_sent"
+        ]
+      }
+    },
+    {
+      "flow_id": "sample|192.168.1.11|192.168.1.30|443|tcp",
+      "method": "spectral_entropy_detector",
+      "event_count": 3,
+      "score": null,
+      "status": "skipped",
+      "skip_reason": "time_deltas: fewer_than_4_observations; bytes_sent: fewer_than_5_observations",
+      "reason": "time_deltas: fewer_than_4_observations; bytes_sent: fewer_than_5_observations",
+      "feature_scores": {
+        "time_deltas": null,
+        "bytes_sent": null
+      },
+      "feature_details": {
+        "time_deltas": {
+          "d": 2,
+          "status": "skipped",
+          "skip_reason": "fewer_than_4_observations"
+        },
+        "bytes_sent": {
+          "d": 3,
+          "status": "skipped",
+          "skip_reason": "fewer_than_5_observations"
+        }
+      },
+      "metadata": {
+        "top_k_harmonics": 2,
+        "use_lombscargle": true,
+        "features": [
+          "time_deltas",
+          "bytes_sent"
+        ]
+      }
+    }
+  ]
+}

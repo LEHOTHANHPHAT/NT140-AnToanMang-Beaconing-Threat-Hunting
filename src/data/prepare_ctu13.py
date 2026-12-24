@@ -47,6 +47,24 @@ def dump(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
+def _parse_optional_int(value):
+    text = (value or "").strip()
+    if not text:
+        return None
+    parsed = int(text)
+    return parsed if parsed >= 0 else None
+
+
+def _parse_optional_float(value):
+    text = (value or "").strip()
+    if not text:
+        return None
+    parsed = float(text)
+    if not (parsed >= 0.0 and parsed != float("inf")):
+        return None
+    return parsed
+
+
 def parse_event(row):
     """Parse a selected TCP/UDP record; source/destination stay as recorded."""
     if None in row or any(row.get(name) is None for name in REQUIRED):
@@ -63,9 +81,18 @@ def parse_event(row):
     byte_count = int(row["SrcBytes"].strip())
     if byte_count < 0:
         raise ValueError("negative_src_bytes")
+    try:
+        total_packets = _parse_optional_int(row.get("TotPkts"))
+    except ValueError:
+        total_packets = None
+    try:
+        duration = _parse_optional_float(row.get("Dur"))
+    except ValueError:
+        duration = None
     return (src, dst, port, row["Proto"].strip().lower(),
             stamp.isoformat(timespec="microseconds"), byte_count,
-            row["Label"].strip(), row["Dir"].strip())
+            row["Label"].strip(), row["Dir"].strip(),
+            total_packets, duration)
 
 
 def convert(input_path, output_dir, dataset_id="ctu13-scenario01-tcp-bootstrap-v1",
@@ -108,7 +135,8 @@ def convert(input_path, output_dir, dataset_id="ctu13-scenario01-tcp-bootstrap-v
             db.execute("PRAGMA cache_size=-32768")
             db.execute("PRAGMA temp_store=FILE")
             db.execute("CREATE TABLE events (src TEXT, dst TEXT, port INTEGER, proto TEXT, "
-                       "stamp TEXT, nbytes INTEGER, label TEXT, direction TEXT, line INTEGER)")
+                       "stamp TEXT, nbytes INTEGER, label TEXT, direction TEXT, "
+                       "totpkts INTEGER, dur REAL, line INTEGER)")
             with input_path.open(encoding="utf-8-sig", newline="") as handle:
                 reader = csv.DictReader(handle, skipinitialspace=True)
                 fields = reader.fieldnames or []
@@ -138,7 +166,7 @@ def convert(input_path, output_dir, dataset_id="ctu13-scenario01-tcp-bootstrap-v
                             if len(examples) < 10:
                                 examples.append({"csv_line": reader.line_num, "error": reason})
                         else:
-                            db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?)",
+                            db.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                                        (*event, reader.line_num))
                             quality["accepted_rows"] += 1
                     if quality["total_rows"] % 250000 == 0:
@@ -184,6 +212,10 @@ def convert(input_path, output_dir, dataset_id="ctu13-scenario01-tcp-bootstrap-v
                             "bytes_sent": [event[5] for event in events],
                             "bytes_semantics": "argus_src_bytes",
                         }
+                        if all(event[8] is not None for event in events):
+                            flow["total_packets"] = [event[8] for event in events]
+                        if all(event[9] is not None for event in events):
+                            flow["durations"] = [event[9] for event in events]
                         audit = {
                             "flow_id": flow_id, "event_count": len(events),
                             "category": status, "category_counts": dict(category_counts),

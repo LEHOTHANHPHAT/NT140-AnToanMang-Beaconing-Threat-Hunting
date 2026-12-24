@@ -1,0 +1,8 @@
+{
+  "paper_nss_auc": 0.8,
+  "paper_nss_prec": 1.0,
+  "paper_nss_acc": 0.7991,
+  "paper_nss_fpr": 0.0,
+  "paper_stat_auc": 0.54,
+  "paper_stat_prec": 0.0
+}

@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0",
+  "scores": [
+    {
+      "score": 0.998344,
+      "status": "ok",
+      "skip_reason": "",
+      "feature_scores": {
+        "time_deltas": 1.0,
+        "bytes_sent": 0.996689
+      },
+      "flow_id": "sample|192.168.1.10|192.168.1.20|80|tcp",
+      "method": "netspectra_sentinel_ensemble",
+      "event_count": 5,
+      "reason": "",
+      "metadata": {
+        "state_model": "ct_hmm",
+        "features": [
+          "time_deltas",
+          "bytes_sent"
+        ],
+        "partial_policy": "fallback",
+        "use_spectral": true,
+        "length_shrinkage_k": 0.0,
+        "raw_score": 0.998344
+      }
+    },
+    {
+      "score": null,
+      "status": "skipped",
+      "skip_reason": "time_deltas: skipped because all branches are skipped; bytes_sent: skipped because all branches are skipped",
+      "feature_scores": {
+        "time_deltas": null,
+        "bytes_sent": null
+      },
+      "flow_id": "sample|192.168.1.11|192.168.1.30|443|tcp",
+      "method": "netspectra_sentinel_ensemble",
+      "event_count": 3,
+      "reason": "time_deltas: skipped because all branches are skipped; bytes_sent: skipped because all branches are skipped",
+      "metadata": {
+        "state_model": "ct_hmm",
+        "features": [
+          "time_deltas",
+          "bytes_sent"
+        ],
+        "partial_policy": "fallback",
+        "use_spectral": true,
+        "length_shrinkage_k": 0.0,
+        "raw_score": null
+      }
+    }
+  ]
+}

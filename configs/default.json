@@ -6,37 +6,58 @@
   "baseline": {
     "min_events": 5
   },
+  "rita": {
+    "min_events": 5,
+    "features": ["time_deltas", "bytes_sent"]
+  },
   "hmm": {
     "min_events": 5,
-    "n_states": 2,
-    "n_iter": 100,
+    "n_states": 5,
+    "n_iter": 60,
     "random_seed": 42,
-    "n_init": 3,
+    "n_init": 2,
     "state_selection": "bic",
-    "variance_floor_ratio": 0.001
+    "scoring_mode": "regularized",
+    "variance_floor_ratio": 0.001,
+    "features": ["time_deltas", "bytes_sent"]
   },
   "ct_hmm": {
     "min_events": 5,
-    "n_states": 2,
-    "n_iter": 50,
+    "n_states": 5,
+    "n_iter": 35,
     "random_seed": 42,
-    "n_init": 3,
-    "tolerance": 0.00001,
+    "n_init": 2,
+    "tolerance": 0.0001,
     "state_selection": "bic",
-    "variance_floor_ratio": 0.001
+    "scoring_mode": "regularized",
+    "q_update": "van_loan",
+    "variance_floor_ratio": 0.001,
+    "features": ["time_deltas", "bytes_sent"]
   },
   "tsd": {
     "mode": "event",
-    "period": 6,
+    "decomposition": "stl",
+    "period": "auto",
+    "max_auto_period": 12,
     "bin_size_seconds": 10,
     "clock_period_seconds": 60,
     "clock_aggregation": "sum",
     "z_threshold": 3.0,
-    "min_events": 5
+    "scoring_mode": "regularized",
+    "min_events": 5,
+    "features": ["time_deltas", "bytes_sent"]
+  },
+  "spectral": {
+    "min_events": 5,
+    "top_k_harmonics": 2,
+    "use_lombscargle": true,
+    "features": ["time_deltas", "bytes_sent"]
   },
   "ensemble": {
     "state_model": "ct_hmm",
     "features": ["time_deltas", "bytes_sent"],
-    "partial_policy": "fallback"
+    "partial_policy": "fallback",
+    "use_spectral": true,
+    "length_shrinkage_k": 0.0
   }
 }

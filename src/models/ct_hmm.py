@@ -1,21 +1,25 @@
 """Continuous-time Hidden Markov Model with Gaussian emissions.
 
 This module is intentionally separate from the discrete-step HMM. Hidden-state
-transitions are functions of elapsed time through a CTMC generator ``Q`` and
+transitions are exact matrix exponentials of a CTMC generator ``Q``:
 ``P(Δt) = expm(Q Δt)`` (scipy.linalg.expm).
 
 Implementation notes (see docs/methodology.md for the full discussion):
 
-* Score: dominant-state share weighted by emission regularity, shared with the
-  discrete HMM (src/models/state_scoring.py). Higher = more beaconing-like.
-* Emission variances are floored (scale-aware), so zero-variance sequences are
-  scored instead of skipped.
-* Number of states is chosen by BIC over 1..n_states (``state_selection``).
-* ``Q`` is re-estimated with a first-order approximation of the exact CT-HMM
-  EM step; see :func:`update_generator`.
-* Speed: ``expm`` is evaluated once per distinct Δt per EM iteration
-  (batched), forward-backward uses scaled probabilities with vectorised
-  ``xi`` accumulation, and EM stops at ``n_iter`` or at relative tolerance.
+* **Exact Van Loan EM (default ``q_update="van_loan"``)**: computes exact
+  end-point conditioned expected dwell times ``E[T_i | X(0)=a, X(Δt)=b]`` and
+  expected jump counts ``E[N_ij | X(0)=a, X(Δt)=b]`` via Van Loan's block
+  matrix exponential (Metzner et al., 2007; Liu et al., 2015), batched over
+  distinct positive intervals ``Δt``. The fast first-order approximation
+  (:func:`update_generator`, ``q_update="first_order"``) is also retained.
+* **Multi-state selection**: supports ``"bic"`` (default, 1..n_states),
+  ``"likelihood"`` (2..n_states as in Mahboubi et al., 2025 Sec. 5.6), and
+  ``"fixed"``.
+* **Scoring**: ``"regularized"`` (default, ``(n_b/d) / (1 + CV_b)``) or
+  ``"paper"`` (Eq. 1, ``n_b/d``) for ablation studies.
+* **Speed**: ``expm`` is batched over distinct positive ``Δt``, and
+  forward-backward uses Rabiner-scaled vectorized operations with log-space
+  fallback.
 """
 
 import math
@@ -38,7 +42,7 @@ from src.models.state_scoring import (
 
 DEFAULT_CONFIG = {
     "min_events": 5,
-    "n_states": 2,
+    "n_states": 5,
     # Upper bound on EM iterations per initialisation.
     "n_iter": 50,
     "random_seed": 42,
@@ -46,7 +50,12 @@ DEFAULT_CONFIG = {
     # Relative log-likelihood tolerance: |ΔLL| <= tolerance * max(1, |LL|).
     "tolerance": 1e-5,
     "state_selection": "bic",
+    "scoring_mode": "regularized",
+    # "van_loan" (exact CT-HMM EM) or "first_order" (fast approximation).
+    "q_update": "van_loan",
     "variance_floor_ratio": DEFAULT_VARIANCE_FLOOR_RATIO,
+    "max_observations": 512,
+    "features": ["time_deltas", "bytes_sent"],
 }
 
 _TINY = np.finfo(float).tiny
@@ -83,8 +92,17 @@ def _cthmm_config(config=None):
         raise ValueError("CT-HMM tolerance must be positive.")
     if merged["variance_floor_ratio"] <= 0:
         raise ValueError("CT-HMM variance_floor_ratio must be positive.")
-    if merged["state_selection"] not in ("bic", "fixed"):
-        raise ValueError("CT-HMM state_selection must be 'bic' or 'fixed'.")
+    if merged["state_selection"] not in ("bic", "fixed", "likelihood"):
+        raise ValueError("CT-HMM state_selection must be 'bic', 'fixed', or 'likelihood'.")
+    if merged["scoring_mode"] not in ("regularized", "paper"):
+        raise ValueError("CT-HMM scoring_mode must be 'regularized' or 'paper'.")
+    if merged["q_update"] not in ("van_loan", "first_order"):
+        raise ValueError("CT-HMM q_update must be 'van_loan' or 'first_order'.")
+    max_obs = merged["max_observations"]
+    if max_obs is not None and (isinstance(max_obs, bool) or not isinstance(max_obs, int) or max_obs < 10):
+        raise ValueError("CT-HMM max_observations must be None or an integer >= 10.")
+    if not isinstance(merged["features"], list) or not merged["features"]:
+        raise ValueError("CT-HMM features must be a nonempty list.")
     return merged
 
 
@@ -152,11 +170,11 @@ def _initial_q(n_states, elapsed_times, random_seed):
     mean_dt = float(np.mean(positive_times)) if positive_times.size else 1.0
 
     rng = np.random.default_rng(random_seed)
-    scale = rng.uniform(0.5, 1.5) / max(mean_dt, 1e-12)
-
     Q = np.zeros((n_states, n_states), dtype=float)
     if n_states > 1:
-        Q[:] = scale / (n_states - 1)
+        # Distinct positive off-diagonal rates avoid repeated eigenvalues at iter 0.
+        raw = rng.uniform(0.4, 1.6, size=(n_states, n_states))
+        Q[:] = raw / (max(mean_dt, 1e-12) * (n_states - 1))
         np.fill_diagonal(Q, 0.0)
         np.fill_diagonal(Q, -Q.sum(axis=1))
     return Q
@@ -170,7 +188,7 @@ def _emission_log_probabilities(observations, means, variances):
     )
 
 
-def _forward_backward_log(log_emissions, transition_matrices, pi):
+def _forward_backward_log(log_emissions, transition_matrices, pi, return_step_xi=False):
     """Log-space forward-backward; slow but robust fallback."""
     d, n_states = log_emissions.shape
     log_P = np.log(np.maximum(transition_matrices, _TINY))
@@ -194,19 +212,22 @@ def _forward_backward_log(log_emissions, transition_matrices, pi):
         log_xi = (alpha[:-1, :, None] + log_P[: d - 1]
                   + (log_emissions[1:] + beta[1:])[:, None, :])
         log_xi -= logsumexp(log_xi, axis=(1, 2), keepdims=True)
-        xi_sum = np.exp(log_xi).sum(axis=0)
+        step_xi = np.exp(log_xi)
+        xi_sum = step_xi.sum(axis=0)
     else:
+        step_xi = np.zeros((0, n_states, n_states))
         xi_sum = np.zeros((n_states, n_states))
+    if return_step_xi:
+        return gamma, xi_sum, float(log_likelihood), step_xi
     return gamma, xi_sum, float(log_likelihood)
 
 
-def _forward_backward(log_emissions, transition_matrices, pi):
+def _forward_backward(log_emissions, transition_matrices, pi, return_step_xi=False):
     """Scaled forward-backward.
 
-    Returns (gamma, xi_sum, log_likelihood). Emissions are rescaled per
-    time step and alpha/beta normalised per step (Rabiner scaling), which is
-    exact and avoids per-step ``logsumexp``. ``xi`` is accumulated with one
-    vectorised expression. Falls back to log space if scaling underflows.
+    Returns (gamma, xi_sum, log_likelihood) by default, or appends per-step
+    ``xi`` (shape ``(d - 1, n, n)``) when ``return_step_xi=True`` for exact
+    Van Loan CT-HMM M-steps.
     """
     d, n_states = log_emissions.shape
     transition_matrices = np.asarray(transition_matrices, dtype=float)
@@ -218,13 +239,17 @@ def _forward_backward(log_emissions, transition_matrices, pi):
     a = np.maximum(pi, 0.0) * B[0]
     scale[0] = a.sum()
     if not scale[0] > 0:
-        return _forward_backward_log(log_emissions, transition_matrices, pi)
+        return _forward_backward_log(
+            log_emissions, transition_matrices, pi, return_step_xi=return_step_xi
+        )
     alpha[0] = a / scale[0]
     for k in range(1, d):
         a = (alpha[k - 1] @ transition_matrices[k - 1]) * B[k]
         s = a.sum()
         if not (s > 0 and np.isfinite(s)):
-            return _forward_backward_log(log_emissions, transition_matrices, pi)
+            return _forward_backward_log(
+                log_emissions, transition_matrices, pi, return_step_xi=return_step_xi
+            )
         scale[k] = s
         alpha[k] = a / s
 
@@ -242,11 +267,14 @@ def _forward_backward(log_emissions, transition_matrices, pi):
 
     if d > 1:
         right = (B[1:] * beta[1:]) / scale[1:, None]
-        xi = alpha[:-1, :, None] * transition_matrices[: d - 1] * right[:, None, :]
-        xi /= np.maximum(xi.sum(axis=(1, 2), keepdims=True), _EPS)
-        xi_sum = xi.sum(axis=0)
+        step_xi = alpha[:-1, :, None] * transition_matrices[: d - 1] * right[:, None, :]
+        step_xi /= np.maximum(step_xi.sum(axis=(1, 2), keepdims=True), _EPS)
+        xi_sum = step_xi.sum(axis=0)
     else:
+        step_xi = np.zeros((0, n_states, n_states))
         xi_sum = np.zeros((n_states, n_states))
+    if return_step_xi:
+        return gamma, xi_sum, log_likelihood, step_xi
     return gamma, xi_sum, log_likelihood
 
 
@@ -315,6 +343,127 @@ def update_generator(gamma, xi_sum, transition_times, epsilon=1e-8):
     return Q
 
 
+def _van_loan_integrals_block_expm(Q, unique_times, ratio):
+    """Fallback Van Loan block-matrix expm when Q is defective / ill-conditioned."""
+    u_count = unique_times.size
+    n = Q.shape[0]
+    blocks = np.zeros((u_count, n, n, 2 * n, 2 * n), dtype=float)
+    q_scaled = Q[None, :, :] * unique_times[:, None, None]
+    blocks[:, :, :, :n, :n] = q_scaled[:, None, None, :, :]
+    blocks[:, :, :, n:, n:] = q_scaled[:, None, None, :, :]
+    for a in range(n):
+        for b in range(n):
+            blocks[:, a, b, a, n + b] = unique_times
+    exp_blocks = expm(blocks.reshape(-1, 2 * n, 2 * n)).reshape(
+        u_count, n, n, 2 * n, 2 * n
+    )
+    integrals = np.maximum(exp_blocks[:, :, :, :n, n:], 0.0)
+    return np.einsum("uij,uabij->ab", ratio, integrals)
+
+
+def _van_loan_integrals_eigen(Q, unique_times, ratio):
+    """Exact O(n^3) eigendecomposition shortcut (Liu et al., NIPS 2015).
+
+    Returns ``S[a, b] = sum_{u,i,j} ratio[u,i,j] * F_ab(Δt_u)[i,j]`` or
+    ``None`` when ``Q`` is nearly defective and requires block ``expm``.
+    """
+    eigvals, U = np.linalg.eig(Q)
+    if not np.isfinite(eigvals).all() or not np.isfinite(U).all():
+        return None
+    if float(np.linalg.cond(U)) > 1e7:
+        return None
+    try:
+        V = np.linalg.inv(U)
+    except np.linalg.LinAlgError:
+        return None
+
+    # e^{d_p * t_u}, shape (u_count, n)
+    exp_dt = np.exp(unique_times[:, None] * eigvals[None, :])
+    diff = eigvals[:, None] - eigvals[None, :]  # (n, n)
+    same = np.abs(diff) < 1e-10
+    safe_diff = np.where(same, 1.0, diff)
+    # X[u, p, q] = (e^{d_p t_u} - e^{d_q t_u}) / (d_p - d_q), or t_u * e^{d_p t_u}
+    num = exp_dt[:, :, None] - exp_dt[:, None, :]
+    X = np.where(
+        same[None, :, :],
+        unique_times[:, None, None] * exp_dt[:, :, None],
+        num / safe_diff[None, :, :],
+    )
+
+    # A_u = U^T @ R_u @ V^T  ->  G = sum_u (A_u * X_u)  ->  S = Re(V^T @ G @ U^T)
+    A = np.einsum("ip,uij,jq->upq", U, ratio, V.T)
+    G = np.einsum("upq,upq->pq", A, X)
+    S = np.real(V.T @ G @ U.T)
+    if not np.isfinite(S).all():
+        return None
+    return np.maximum(S, 0.0)
+
+
+def update_generator_van_loan(Q, step_xi, transition_times, epsilon=1e-8):
+    """Exact CT-HMM EM M-step (Van Loan / Liu et al., NIPS 2015).
+
+    Evaluates end-point conditioned expected dwell times ``E[T_a | X_k, X_{k+1}]``
+    and expected jump counts ``E[N_ab | X_k, X_{k+1}]`` analytically. Uses the
+    exact ``O(n^3)`` eigendecomposition formulation (Liu et al., 2015) and
+    automatically falls back to batched ``2n x 2n`` Van Loan block ``expm``
+    when ``Q`` is nearly defective.
+    """
+    Q = np.asarray(Q, dtype=float)
+    n = Q.shape[0]
+    if n < 2 or step_xi.shape[0] == 0:
+        return np.zeros((n, n), dtype=float)
+
+    times = np.asarray(transition_times[: step_xi.shape[0]], dtype=float)
+    positive_mask = times > 0
+    if not np.any(positive_mask):
+        return np.zeros((n, n), dtype=float)
+
+    pos_times = times[positive_mask]
+    pos_xi = step_xi[positive_mask]
+    unique_times, inverse = np.unique(pos_times, return_inverse=True)
+    u_count = unique_times.size
+
+    # Aggregate posterior endpoint probabilities W_u[i, j] per distinct Δt_u.
+    weights = np.zeros((u_count, n, n), dtype=float)
+    np.add.at(weights, inverse, pos_xi)
+
+    # P_u = expm(Q * Δt_u) for each unique Δt_u.
+    unique_P = _normalise_rows(expm(Q[None, :, :] * unique_times[:, None, None]))
+    ratio = np.divide(
+        weights,
+        unique_P,
+        out=np.zeros_like(weights),
+        where=unique_P > _TINY,
+    )
+
+    S = _van_loan_integrals_eigen(Q, unique_times, ratio)
+    if S is None:
+        if u_count <= 64:
+            S = _van_loan_integrals_block_expm(Q, unique_times, ratio)
+        else:
+            # Defective Q on many distinct microsecond intervals: safe first-order fallback.
+            gamma_approx = step_xi.sum(axis=2)
+            xi_sum = step_xi.sum(axis=0)
+            return update_generator(
+                np.vstack([gamma_approx, gamma_approx[-1:]]),
+                xi_sum,
+                times,
+                epsilon=epsilon,
+            )
+
+    dwell = np.diag(S)
+    expected_jumps = np.maximum(Q, 0.0) * S
+    np.fill_diagonal(expected_jumps, 0.0)
+
+    Q_new = np.zeros((n, n), dtype=float)
+    for a in range(n):
+        if dwell[a] > epsilon:
+            Q_new[a] = (expected_jumps[a] + epsilon) / (dwell[a] + epsilon)
+            Q_new[a, a] = 0.0
+            Q_new[a, a] = -Q_new[a].sum()
+    return Q_new
+
+
 def _valid_vector(flow, feature_name):
     value = flow.get(feature_name)
     if not isinstance(value, list):
@@ -355,6 +504,7 @@ def _fit_feature(observations, transition_times, config, seed, n_states=None, fl
     pi = np.full(n_states, 1.0 / n_states)
     Q = _initial_q(n_states, transition_times, seed)
 
+    use_van_loan = config.get("q_update", "van_loan") == "van_loan"
     log_likelihood = -np.inf
     converged = False
     iterations = 0
@@ -362,7 +512,13 @@ def _fit_feature(observations, transition_times, config, seed, n_states=None, fl
         iterations += 1
         P = transition_matrices(Q, transition_times)
         log_emissions = _emission_log_probabilities(observations, means, variances)
-        gamma, xi_sum, new_log_likelihood = _forward_backward(log_emissions, P, pi)
+        if use_van_loan:
+            gamma, xi_sum, new_log_likelihood, step_xi = _forward_backward(
+                log_emissions, P, pi, return_step_xi=True
+            )
+        else:
+            gamma, xi_sum, new_log_likelihood = _forward_backward(log_emissions, P, pi)
+            step_xi = None
 
         improvement = new_log_likelihood - log_likelihood
         log_likelihood = new_log_likelihood
@@ -378,7 +534,10 @@ def _fit_feature(observations, transition_times, config, seed, n_states=None, fl
         variances = np.maximum(
             (gamma * residual * residual).sum(axis=0) / occupancy, floor,
         )
-        Q = update_generator(gamma, xi_sum, transition_times)
+        if use_van_loan:
+            Q = update_generator_van_loan(Q, step_xi, transition_times)
+        else:
+            Q = update_generator(gamma, xi_sum, transition_times)
 
     P = transition_matrices(Q, transition_times)
     log_emissions = _emission_log_probabilities(observations, means, variances)
@@ -397,13 +556,17 @@ def _fit_feature(observations, transition_times, config, seed, n_states=None, fl
 
 
 def _fit_best(values, transition_times, settings):
-    """Fit every candidate state count, keep the BIC-best model."""
+    """Fit every candidate state count, keep the BIC- or likelihood-best model."""
     d = len(values)
     floor = variance_floor(values, settings["variance_floor_ratio"])
+    max_feasible_k = max(1, min(settings["n_states"], d // 2 if d >= 4 else d))
     if is_degenerate(values, floor):
         candidate_states = (1,)
     elif settings["state_selection"] == "bic":
-        candidate_states = range(1, min(settings["n_states"], d) + 1)
+        candidate_states = range(1, max_feasible_k + 1)
+    elif settings["state_selection"] == "likelihood":
+        low = 2 if max_feasible_k >= 2 else 1
+        candidate_states = range(low, max_feasible_k + 1)
     else:
         candidate_states = (settings["n_states"],)
 
@@ -424,11 +587,21 @@ def _fit_best(values, transition_times, settings):
                     fit = candidate
         fit["n_states"] = k
         fit["bic"] = bic(fit["log_likelihood"], _n_parameters(k), d)
-        if best is None or fit["bic"] < best["bic"]:
+        if best is None:
+            best = fit
+        elif settings["state_selection"] == "likelihood":
+            if fit["log_likelihood"] > best["log_likelihood"]:
+                best = fit
+        elif fit["bic"] < best["bic"]:
             best = fit
 
     score, details = dominant_state_score(
-        best["states"], best["means"], best["variances"], d=d, floor=floor,
+        best["states"],
+        best["means"],
+        best["variances"],
+        d=d,
+        floor=floor,
+        scoring_mode=settings["scoring_mode"],
     )
     best["details"] = details
     return score, best
@@ -441,7 +614,7 @@ def _transition_times_for(flow, feature_name, values):
         return values[1:] if d > 1 else np.asarray([]), ""
     raw = flow.get("time_deltas", [])
     if not isinstance(raw, list) or len(raw) != d - 1:
-        return None, "bytes_sent_time_deltas_length_mismatch"
+        return None, f"{feature_name}_time_deltas_length_mismatch"
     try:
         times = np.asarray(raw, dtype=float)
     except (TypeError, ValueError):
@@ -463,7 +636,7 @@ def score_flow(flow, config=None):
     skip_reasons = []
     fits = []
 
-    for feature_name in ("time_deltas", "bytes_sent"):
+    for feature_name in settings["features"]:
         score = None
         fit = None
         values, skip_reason = _valid_vector(flow, feature_name)
@@ -481,6 +654,10 @@ def score_flow(flow, config=None):
             else:
                 times, skip_reason = _transition_times_for(flow, feature_name, values)
                 if not skip_reason:
+                    max_obs = settings["max_observations"]
+                    if max_obs is not None and len(values) > max_obs:
+                        values = values[:max_obs]
+                        times = times[: max_obs - 1]
                     try:
                         score, fit = _fit_best(values, times, settings)
                     except (FloatingPointError, ValueError, np.linalg.LinAlgError):
@@ -528,7 +705,10 @@ def score_flow(flow, config=None):
             "n_iter": settings["n_iter"],
             "n_init": settings["n_init"],
             "state_selection": settings["state_selection"],
+            "scoring_mode": settings["scoring_mode"],
+            "q_update": settings["q_update"],
             "variance_floor_ratio": settings["variance_floor_ratio"],
+            "features": list(settings["features"]),
             "random_seed": settings["random_seed"],
             "seed": fits[0]["seed"] if fits else settings["random_seed"],
             "converged": bool(fits) and all(fit["converged"] for fit in fits),

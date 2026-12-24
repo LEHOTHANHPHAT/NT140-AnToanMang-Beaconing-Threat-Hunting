@@ -5,14 +5,17 @@ import json
 import sys
 from pathlib import Path
 
+from src.baselines.rita import score_flows as score_rita
 from src.baselines.statistical import score_flows
 from src.data.prepare import prepare_csv, save_json
 from src.models.ct_hmm import score_flows as score_ct_hmm
-from src.models.hmm import score_flows as score_hmm
-from src.models.tsd import score_flows as score_tsd
 from src.models.ensemble import score_flows as score_ensemble
+from src.models.hmm import score_flows as score_hmm
+from src.models.spectral import score_flows as score_spectral
+from src.models.tsd import score_flows as score_tsd
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+SUPPORTED_SCHEMA_VERSIONS = {"1.0", "1.1"}
 
 
 def load_config(path):
@@ -56,6 +59,10 @@ def _model_scores(payload, model_name, config):
         return score_ct_hmm(flows, config)
     if model_name == "tsd":
         return score_tsd(flows, config)
+    if model_name == "spectral":
+        return score_spectral(flows, config)
+    if model_name == "rita":
+        return score_rita(flows, config)
     if model_name == "ensemble":
         ensemble_config = config.get("ensemble", {})
         state_model = ensemble_config.get("state_model", "ct_hmm")
@@ -64,11 +71,17 @@ def _model_scores(payload, model_name, config):
         else:
             hidden_records = score_ct_hmm(flows, config)
         tsd_records = score_tsd(flows, config)
+        spectral_records = (
+            score_spectral(flows, config)
+            if ensemble_config.get("use_spectral", False)
+            else None
+        )
         return score_ensemble(
             flows,
             hidden_records,
             tsd_records,
             config,
+            spectral_records=spectral_records,
         )
     raise ValueError("Unknown model name.")
 
@@ -94,7 +107,7 @@ def main(argv=None):
     model_parser = subparsers.add_parser("model")
     model_parser.add_argument(
         "--name",
-        choices=("hmm", "ct_hmm", "tsd", "ensemble"),
+        choices=("hmm", "ct_hmm", "tsd", "spectral", "rita", "ensemble"),
         required=True,
     )
 
@@ -112,20 +125,25 @@ def main(argv=None):
             print(f"Flows: {_ascii_path(config['processed_json'])}")
         else:
             payload = json.loads(config["processed_json"].read_text(encoding="utf-8"))
+        schema_version = payload.get("schema_version")
         if args.command in ("baseline", "demo"):
-            if payload.get("schema_version") != "1.0":
-                raise ValueError("Expected processed data schema_version 1.0.")
+            if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+                raise ValueError(
+                    f"Unsupported processed data schema_version: {schema_version!r}."
+                )
             records = score_flows(payload["flows"], config["baseline"]["min_events"])
-            save_json({"schema_version": "1.0", "scores": records}, config["scores_json"])
+            save_json({"schema_version": schema_version, "scores": records}, config["scores_json"])
             ok = sum(record["status"] == "ok" for record in records)
             print(f"Baseline: {ok} scored / {len(records) - ok} skipped.")
             print(f"Scores: {_ascii_path(config['scores_json'])}")
         elif args.command == "model":
-            if payload.get("schema_version") != "1.0":
-                raise ValueError("Expected processed data schema_version 1.0.")
+            if schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+                raise ValueError(
+                    f"Unsupported processed data schema_version: {schema_version!r}."
+                )
             records = _model_scores(payload, args.name, config)
             output_path = _model_output_path(args.name, config)
-            save_json({"schema_version": "1.0", "scores": records}, output_path)
+            save_json({"schema_version": schema_version, "scores": records}, output_path)
             _print_model_stats(args.name, records, output_path)
         return 0
     except (OSError, ValueError, KeyError, TypeError) as error:

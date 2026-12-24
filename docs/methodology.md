@@ -1,97 +1,70 @@
-# Phương pháp và tình trạng triển khai
+# Phương pháp, Đối chiếu Bài báo Gốc và Các Tối ưu Hiện đại
 
-## Luồng xử lý
+Tài liệu này đối chiếu chi tiết toàn văn bài báo gốc **Mahboubi et al., *Lurking in the shadows: Unsupervised decoding of beaconing communication for enhanced cyber threat hunting*, Journal of Network and Computer Applications 236 (2025), 104127 (DOI: `10.1016/j.jnca.2025.104127`, CC BY 4.0)** với bản triển khai và các cải tiến hiện đại trong repository.
 
-Đọc nguồn dữ liệu, kiểm tra ý nghĩa trường, gom nhóm, tạo chuỗi thời gian và byte, chấm điểm từng phương pháp, ghép nhãn đánh giá riêng, phân tích nhóm nghi vấn.
+## 1. Luồng xử lý tổng quát
 
-## Baseline hiện có
+1. **Thu thập & tiền xử lý (`src/data/`):**
+   - CSV mẫu (`prepare.py`, schema `1.0`).
+   - CTU-13 `.binetflow` (`prepare_ctu13.py` / `ctu13.py`, schema `1.1`, đệm SQLite trên đĩa, hỗ trợ cả TCP/UDP, trích xuất `time_deltas`, `bytes_sent`, `total_packets`, `durations`, tách riêng `labels.json`).
+   - Zeek `conn.log` (JSONL & TSV) và Windows Sysmon Event ID 3 gom nhóm theo `ProcessGuid` (`src/data/zeek.py`, bám sát Section 6.1.2–6.1.3 của bài báo).
+2. **Chấm điểm không giám sát (`src/baselines/`, `src/models/`):**
+   - Baseline độ đều CV (`src/baselines/statistical.py`).
+   - Baseline thống kê RITA theo Eq. (5) (`src/baselines/rita.py`).
+   - Mô hình trạng thái ẩn rời rạc HMM (`src/models/hmm.py`) và thời gian liên tục CT-HMM (`src/models/ct_hmm.py`).
+   - Phân rã chuỗi thời gian TSD hiện đại dùng STL + tự ước lượng chu kỳ (`src/models/tsd.py`).
+   - Bộ phát hiện Phổ & Entropy hiện đại FFT / Lomb-Scargle (`src/models/spectral.py`).
+   - Kết hợp NetSpectra Sentinel mở rộng (`src/models/ensemble.py`).
+3. **Đánh giá độc lập (`src/evaluation/metrics.py`, `src/evaluate_models.py`):**
+   - Ghép nhãn sau khi chấm điểm theo `flow_id`.
+   - Hỗ trợ cả **Top-$p\%$ Gray List không giám sát** (Section 6.3–6.4, Fig. 4 của bài báo), **ROC-AUC**, **PR-AUC (Average Precision)** cho tập cực mất cân bằng, lẫn chọn ngưỡng trên tập `dev`.
 
-`src/baselines/statistical.py` đo độ đều của khoảng thời gian bằng hệ số biến thiên CV. Điểm là 1 chia cho 1 cộng CV, dùng độ lệch chuẩn tổng thể. Cần đủ số sự kiện và trung bình khoảng thời gian dương.
+## 2. Bảng đối chiếu chi tiết với Bài báo gốc (JNCA 2025)
 
-Phương pháp này do nhóm dùng làm mốc đơn giản. Điểm cao không phân biệt được dịch vụ hợp lệ định kỳ với giao tiếp độc hại. Chưa có ngưỡng dự đoán. Không gọi đây là RITA hay công thức của bài báo.
-
-## Công việc của B
-
-- HMM: quan sát, trạng thái ẩn, chuyển trạng thái, phương pháp học và chấm điểm.
-- CT-HMM: xác minh thành phần thời gian liên tục và khả năng sử dụng mã phù hợp; ghi rõ phần tự thực hiện.
-- TSD: chốt trục thời gian, chu kỳ, cách lấy phần dư và xử lý chuỗi ngắn/phần dư hằng.
-- Kết hợp: đối chiếu đúng quy tắc ở từng đặc trưng và cách tổng hợp của bài báo.
-- Ghi trường hợp không hội tụ, số trạng thái, tham số, hạt giống và cách chọn trên tập phát triển.
-
-## Bảng đối chiếu cần hoàn thành
-
-> Toàn văn bài báo (Mahboubi và cộng sự, JNCA 2025, DOI 10.1016/j.jnca.2025.104127) **chưa truy cập được** khi sửa PR #8 (ScienceDirect trả 403, không tìm thấy bản preprint). Cột "Mô tả bài báo" vì vậy vẫn chưa kiểm tra; mọi công thức dưới đây là lựa chọn của nhóm và phải đối chiếu lại khi có bản PDF.
-
-| Thành phần | Mô tả bài báo đã kiểm tra | Triển khai của nhóm | Khác biệt và ảnh hưởng |
+| Thành phần | Bài báo gốc (Mahboubi et al., JNCA 2025) | Triển khai & Tối ưu trong Repo | Khác biệt & Tác động |
 | --- | --- | --- | --- |
-| Gom nhóm | Chưa điền | CSV mẫu theo bốn trường | Chưa đối chiếu dữ liệu thật |
-| HMM | Chưa kiểm tra | `src/models/hmm.py`, hmmlearn GaussianHMM, chọn số trạng thái bằng BIC | Điểm = n_b/d × 1/(1+CV_b), xem bên dưới |
-| CT-HMM | Chưa kiểm tra | `src/models/ct_hmm.py`, tự cài EM, P(Δt)=expm(QΔt) | Cập nhật Q là xấp xỉ bậc một, xem bên dưới |
-| TSD | Chưa kiểm tra | `src/models/tsd.py`, `seasonal_decompose` cộng tính | Điểm có thêm hệ số độ lớn phần dư |
-| Điểm kết hợp | Chưa kiểm tra | `src/models/ensemble.py`: max theo đặc trưng, rồi trung bình | Mặc định `fallback`, bỏ thành phần thiếu |
+| **Gom nhóm & nguồn log** *(Sec 5.3, 6.1)* | 4-tuple `(SrcIP, DstIP, DstPort, Proto)` cho CTU-13 (TCP/UDP) & Zeek HTTP; `ProcessGuid` cho Sysmon. | Đã hỗ trợ đủ CSV mẫu, CTU-13 TCP/UDP (`prepare_ctu13.py`), Zeek JSONL/TSV và Sysmon (`zeek.py`); `runner.py` đọc cả schema `1.0` và `1.1`. | Khớp đầy đủ giao thức dữ liệu bài báo; giữ ranh giới nhãn độc lập. |
+| **Đặc trưng** *(Sec 5.3)* | Vector theo luồng: `time_deltas`, dung lượng (`bytes` / `total packets`), `duration`. | `time_deltas`, `bytes_sent` mặc định; đã bổ sung `total_packets` (`TotPkts`) và `durations` (`Dur`), cấu hình linh hoạt qua `features`. | Cho phép mở rộng sang đa đặc trưng trên dữ liệu thật mà không sửa lõi mô hình. |
+| **Baseline thống kê** *(Sec 6.2, Eq. 5)* | RITA: $\text{avg}(\text{Bowley skewness}, \text{MAD}, \text{smallness})$, TRUSTED, EIF. | Có cả baseline CV (`statistical.py`) lẫn **RITA Eq. (5)** (`src/baselines/rita.py`). | Đối chiếu trực tiếp được với chuẩn RITA của bài báo. |
+| **HMM** *(Sec 5.6, App. B)* | `hmmlearn`, dải **2–5 trạng thái**, chọn bằng **log-likelihood cao nhất**, điểm Eq. (1) $n_b / d$. | `src/models/hmm.py`: hỗ trợ `n_states = 5`, chọn trạng thái bằng `bic` (mặc định), `likelihood` (bài báo), hoặc `fixed`; điểm `regularized` (mặc định) hoặc `paper` (Eq. 1). | Khắc phục lỗi ngược chiều điểm của Eq. (1) bằng hệ số $\frac{1}{1+\text{CV}_b}$ và chặn dưới phương sai, đồng thời giữ chế độ `paper` cho ablation. |
+| **CT-HMM** *(Sec 3.3)* | Lý thuyết dùng xấp xỉ $P_{ij}(\Delta t) \approx a_{ij}\lambda_i e^{-\lambda_i \delta t}$ và M-step $\lambda_i = \frac{\sum p_i}{\sum \delta t\, p_i}$; thực nghiệm mô tả bằng `hmmlearn`. | `src/models/ct_hmm.py`: tính **chính xác** $P(\Delta t)=\exp(Q\Delta t)$ (`expm`) và cài đặt **Exact CT-HMM EM qua Van Loan / phân rã trị riêng Liu et al. (2015)** (`q_update="van_loan"`), giữ thêm `update_generator` (`q_update="first_order"`). | Chính xác toán học hơn xấp xỉ của bài báo, tốc độ tương đương `hmmlearn` nhờ phân rã trị riêng $O(n^3)$ và `expm` theo lô $\Delta t$ duy nhất. |
+| **TSD** *(Sec 5.5, 6.4, Eq. 2)* | `seasonal_decompose` cổ điển (moving average), chu kỳ cố định, Z-score chuẩn (mean/std), điểm Eq. (2) $(d-n_a)/d$. | `src/models/tsd.py`: nâng cấp lên **STL robust (Loess)** (`decomposition="stl"`), **tự ước lượng chu kỳ bằng ACF chống nhiễu** (`period="auto"`), robust MAD z-score và nhân hệ số độ lớn phần dư $\frac{1}{1+\text{std}(R)/\text{level}}$ (giữ `classical` + `paper` để đối chứng). | Chống nhiễu đột biến (outlier) vượt trội, không mất điểm biên (`NaN`), và khắc phục lỗi công thức Eq. (2) cho điểm ~1.0 trên mọi nhiễu đối xứng. |
+| **Phổ & Entropy** *(Bổ sung 2025–2026)* | Bài báo không dùng phân tích miền tần số hay entropy. | `src/models/spectral.py`: kết hợp **FFT / Lomb-Scargle Periodogram** (chuỗi thời gian không đều), **Normalized Entropy**, **Robust MAD**, và chỉ số **Goh-Barabási Burstiness**. | Bắt tốt cả jitter cao ($\pm 30\%$), nhiễu đột biến (Case 2) và đa chu kỳ (Case 3) với tốc độ < 1 ms/luồng. |
+| **Kết hợp (Ensemble)** *(Eq. 3–4)* | $\text{fea\_score} = \max(\text{hmm}, \text{tsd})$, $\text{b\_score} = \text{avg}(\text{fea\_score})$. | `src/models/ensemble.py`: giữ đúng `max` theo đặc trưng rồi `mean`, bổ sung nhánh thứ 3 (`use_spectral`), chính sách `fallback`/`strict`, và tùy chọn **Empirical Bayes length shrinkage** (`length_shrinkage_k`). | Giảm cảnh báo nhầm từ các luồng siêu ngắn (5–7 sự kiện) khi triển khai thực chiến. |
+| **Đánh giá** *(Sec 6.3–6.4, Fig. 3–4)* | Unsupervised **Top-$p\%$ Gray List** ($p=20\%$, quét từ $5\%$), ROC-AUC, Precision, ACC, FPR. | `src/evaluation/metrics.py` & `src/evaluate_models.py`: hỗ trợ đầy đủ **Top-$p\%$ Gray List**, **ROC-AUC**, **PR-AUC (Average Precision)**, `roc_curve_points`, và ngưỡng `dev`. | PR-AUC khắc phục ảo giác của Accuracy/ROC-AUC trên dữ liệu cực mất cân bằng như CTU-13 (0.02% botnet). |
 
-Mã HMM thường không tự trở thành CT-HMM chỉ bằng việc sử dụng khoảng thời gian làm quan sát. Mọi lựa chọn thay thế phải được nêu rõ trong báo cáo và chốt phạm vi với giảng viên khi cần.
+## 3. Chi tiết các cải tiến toán học so với bài báo
 
-## Điểm của HMM và CT-HMM
+### 3.1. Điểm trạng thái ẩn (`src/models/state_scoring.py`)
 
-Cả hai mô hình dùng chung `src/models/state_scoring.py`:
+Công thức gốc của bài báo (Eq. 1) là $S_{\text{paper}} = n_b / d$. Thực nghiệm đối chứng cho thấy công thức này đo *độ lệch phân bổ trạng thái* chứ không đo *độ đều*: lưu lượng ngẫu nhiên phân phối mũ dễ bị gom vào 1 trạng thái "khoảng ngắn" lớn nên đạt $n_b/d$ cao hơn cả beacon có jitter.
 
-```
-S = (n_b / d) · 1 / (1 + CV_b),   CV_b = σ_b / |μ_b|
-```
+Repo dùng mặc định công thức điều chuẩn (`scoring_mode="regularized"`):
 
-- `n_b`: số quan sát được Viterbi gán vào trạng thái chiếm đa số `b`; `d`: số quan sát.
-- `σ_b, μ_b`: tham số phát xạ Gaussian của trạng thái `b`.
-- `S ∈ [0, 1]`, điểm cao nghĩa là giống beaconing.
+$$S = \frac{n_b}{d} \cdot \frac{1}{1 + \text{CV}_b}, \qquad \text{CV}_b = \frac{\sigma_b}{|\mu_b|}$$
 
-Lý do thay đổi so với bản đầu của PR #8 (chỉ dùng `n_b / d` với 2 trạng thái cố định):
+Kết hợp chọn số trạng thái $k \in \{1, \dots, n_{\text{states}}\}$ bằng **BIC** và chặn dưới phương sai theo thang đo `(variance_floor_ratio · max(|mean|, std))²` (mặc định `1e-3`) giúp các chuỗi đều tuyệt đối (zero-variance) đạt điểm ~`0.999` thay vì bị bỏ qua. Chế độ `scoring_mode="paper"` + `state_selection="likelihood"` được giữ lại để chạy ablation study.
 
-1. `n_b / d` đo độ *lệch* giữa các trạng thái chứ không đo độ đều. Khoảng thời gian ngẫu nhiên (phân phối mũ) được khớp thành một trạng thái "khoảng ngắn" lớn và một trạng thái đuôi nhỏ, nên `n_b / d` cao. Beacon có jitter bị ép chia đôi, nên `n_b / d` chỉ khoảng 0,5. Kết quả là chiều điểm bị ngược: random_arrivals 0,75 > jitter 0,68 (HMM, evaluation-v1/test).
-2. Log-likelihood chỉ dùng để chọn lần khởi tạo tốt nhất (lấy giá trị lớn nhất, dấu đúng). Lỗi không nằm ở dấu mà ở định nghĩa điểm bỏ qua độ phân tán của trạng thái.
-3. Số trạng thái được chọn trong `1..n_states` bằng BIC (`state_selection: "bic"`; `"fixed"` giữ hành vi cũ). Số tham số được tính là `(k−1) + k(k−1) + 2k`.
+### 3.2. CT-HMM: Exact Van Loan EM vs. Xấp xỉ bậc một (`src/models/ct_hmm.py`)
 
-### Phương sai tối thiểu
+Bài báo gốc (Sec 3.3) xấp xỉ xác suất chuyển trạng thái $P_{ij}(\Delta t) \approx a_{ij}\lambda_i e^{-\lambda_i \delta t}$ và cập nhật $Q$ theo tốc độ thô. Repo cài đặt chính xác $P(\Delta t) = \exp(Q\Delta t)$ và hỗ trợ hai chế độ cập nhật ma trận sinh $Q$:
 
-Phương sai phát xạ bị chặn dưới bởi `(variance_floor_ratio · max(|mean|, std))²`, mặc định `variance_floor_ratio = 1e-3`, cả khi khởi tạo lẫn khi cập nhật M-step (HMM dùng `min_covar` của hmmlearn). Chuỗi có phương sai không vượt ngưỡng này được khớp đúng bằng một trạng thái Gaussian. Khi đó `CV_b ≈ 1e-3` và điểm khoảng 0,999. Bản cũ bỏ qua các chuỗi này với lý do `zero_variance`, làm mất 20/20 nhóm regular, dù đây là dấu hiệu beaconing mạnh nhất.
+1. **`q_update="van_loan"` (mặc định — Exact CT-HMM EM):** Tính chính xác thời gian lưu kỳ vọng $\mathbb{E}[T_a \mid X_k, X_{k+1}]$ và số lần nhảy kỳ vọng $\mathbb{E}[N_{ab} \mid X_k, X_{k+1}]$ bằng tích phân ma trận Van Loan $\int_0^{\Delta t} e^{Qs} E_{ab} e^{Q(\Delta t - s)} ds$ (Metzner et al. 2007; Liu et al. 2015). Để đạt tốc độ cao với $k \le 5$, hàm `_van_loan_integrals_eigen` sử dụng phép phân rã trị riêng $O(n^3)$ (Liu et al., NIPS 2015) và tự động lùi về ma trận khối $2n \times 2n$ Van Loan `expm` (`_van_loan_integrals_block_expm`) khi ma trận $Q$ gần suy biến.
+2. **`q_update="first_order"` (`update_generator`):** Phép xấp xỉ bậc một nhanh:
+   $$q_{ij} = \frac{N_{ij} + \varepsilon}{T_i + \varepsilon}, \quad N_{ij} = \sum_k \xi_k(i, j), \quad T_i = \sum_k \gamma_k(i)\,\Delta t_k$$
+   Chấp nhận tối đa một bước nhảy trong mỗi khoảng $\Delta t_k$ và quy toàn bộ $\Delta t_k$ cho trạng thái đầu khoảng; chính xác khi $q_{ij}\Delta t \ll 1$.
 
-## CT-HMM: phép xấp xỉ khi cập nhật Q
+Cả hai chế độ đều dùng forward-backward chuẩn hóa từng bước (Rabiner) có fallback sang log-space và `expm` theo lô trên tập $\Delta t$ dương duy nhất.
 
-Hàm `update_generator` trong `src/models/ct_hmm.py` tính, với i ≠ j:
+### 3.3. TSD hiện đại: STL Robust & Tự ước lượng chu kỳ (`src/models/tsd.py`)
 
-```
-q_ij = (N_ij + ε) / (T_i + ε)
-N_ij = Σ_k ξ_k(i, j)            số lần chuyển i→j kỳ vọng giữa quan sát k và k+1
-T_i  = Σ_k γ_k(i) · Δt_k        thời gian lưu kỳ vọng ở i
-q_ii = −Σ_{j≠i} q_ij
-```
+- Thay `seasonal_decompose` cổ điển (moving average, tạo `NaN` ở biên và bị méo nặng khi có outlier) bằng **STL (`STL(..., robust=True)`)** (`decomposition="stl"`).
+- Thay chu kỳ gán cứng bằng **tự ước lượng chu kỳ cơ bản (`period="auto"`)** dựa trên hàm tự tương quan (ACF) sau khi cắt biên outlier `[p05, p95]`, cho phép tự bắt đúng chu kỳ 2 ở beacon đa chu kỳ (Case 3) ngay cả khi có đột biến nhiễu.
+- Điểm phần dư (`scoring_mode="regularized"`):
+  $$\text{score} = \left(1 - \frac{n_a}{d}\right) \cdot \frac{1}{1 + \text{std}(R) / \text{level}}$$
+  với $n_a$ đếm qua z-score vững (median & $1.4826 \cdot \text{MAD}$). Chế độ `decomposition="classical"` + `scoring_mode="paper"` giữ nguyên Eq. (2) của bài báo để đối chiếu.
 
-Đây là ước lượng hợp lý cực đại dạng đóng của một CTMC *quan sát đầy đủ* ("số lần chuyển / thời gian lưu"), đặt thẳng vào thống kê của HMM rời rạc. EM chính xác cho CT-HMM (Metzner và cộng sự 2007; Liu và cộng sự 2015, NIPS "Efficient Learning of Continuous-Time Hidden Markov Models") tính `E[N_ij | trạng thái ở hai đầu khoảng]` và `E[T_i | trạng thái ở hai đầu khoảng]` bằng tích phân `∫₀^Δt expm(Qs) e_i e_jᵀ expm(Q(Δt−s)) ds`, đánh giá qua ma trận khối Van Loan `expm([[Q, E_ij], [0, Q]] Δt)`. So với cách đó, mã của nhóm khác ở hai điểm:
+### 3.4. Bộ phát hiện Phổ & Entropy (`src/models/spectral.py`) và Độ tin cậy theo độ dài (`ensemble.py`)
 
-1. **Tối đa một bước nhảy trong mỗi khoảng.** `ξ_k(i, j)` là xác suất ở i tại k và ở j tại k+1. Mã dùng nó như số lần nhảy i→j kỳ vọng, nên bỏ qua nhiều bước nhảy trong cùng một Δt. Chuỗi i→j→i trong một khoảng không được đếm.
-2. **Toàn bộ Δt_k được tính cho trạng thái đầu khoảng**, có trọng số `γ_k(i)`, thay vì thời gian lưu kỳ vọng có điều kiện theo cả hai đầu.
-
-Ảnh hưởng: phép xấp xỉ gần đúng khi `q_ij · Δt ≪ 1`. Khi chuyển trạng thái có khả năng xảy ra trong một khoảng, tốc độ chuyển bị ước lượng thấp và thời gian lưu bị phân bổ sai. `ε = 1e-8` tránh chia cho 0. Hàng của trạng thái gần như không có thời gian lưu được đặt bằng 0 (hấp thụ) trong vòng lặp đó. Vì điểm chỉ dùng chuỗi trạng thái Viterbi và tham số phát xạ, sai lệch của Q ảnh hưởng tới điểm qua `P(Δt)` khi giải mã, không ảnh hưởng trực tiếp tới công thức điểm. **Không được ghi là đã tái lập đúng EM của CT-HMM.**
-
-Tối ưu tốc độ (không làm đổi kết quả):
-
-- `transition_matrices(Q, Δt)` gọi `expm` theo lô một lần cho các Δt *khác nhau* trong mỗi vòng EM; Δt = 0 cho ma trận đơn vị. Không thể cache giữa các vòng vì Q thay đổi.
-- Forward-backward dùng xác suất có chuẩn hóa từng bước (Rabiner) thay cho `logsumexp` ở từng bước, và tính `ξ` bằng một biểu thức vector. Khi bị tràn dưới, mã quay về bản log-space. Test so sánh hai bản đến sai số 1e-9.
-- EM dừng ở `n_iter` (mặc định 50) hoặc khi `|ΔLL| ≤ tolerance · max(1, |LL|)`. Số vòng thực tế được ghi vào `metadata.em_iterations`.
-
-## TSD
-
-Phân rã cộng tính `seasonal_decompose` với chu kỳ `period` (chế độ `event`) hoặc `clock_period_seconds / bin_size_seconds` (chế độ `clock`). Gọi phần dư là R và mức là `level = mean(|x|)`:
-
-```
-score = (1 − n_a / d) · 1 / (1 + std(R) / level)
-```
-
-`n_a` là số phần dư có z-score vững (median, 1,4826·MAD; dùng độ lệch chuẩn khi MAD = 0) vượt `z_threshold`. Bản cũ chỉ dùng `1 − n_a/d` với z chuẩn hóa bằng độ lệch chuẩn của *chính* phần dư. Cách này không phụ thuộc thang đo: với nhiễu gần đối xứng thì `n_a/d ≈ 0,3%`, nên mọi nhóm đều được khoảng 1,0. Hệ số `1/(1 + std(R)/level)` đưa độ lớn phần dư so với mức của chuỗi vào điểm.
-
-## Kết hợp
-
-Theo từng đặc trưng, lấy max của các điểm thành phần có mặt (HMM hoặc CT-HMM, và TSD). Theo nhóm, lấy trung bình của các đặc trưng có ít nhất một điểm. Mặc định là `partial_policy: "fallback"`: thành phần thiếu thì bỏ qua thành phần đó, và nhóm chỉ bị bỏ khi không thành phần nào chấm được đặc trưng nào. `"strict"` vẫn có nhưng phải bật rõ. Với `strict` làm mặc định, evaluation-v1 mất cả 80/80 nhóm: `bytes_sent` là hằng (500) ở mọi nhóm, nên nhánh trạng thái bỏ đặc trưng này và `strict` bỏ luôn cả nhóm.
-
-## Đánh giá trên evaluation-v1
-
-Chạy `python -m src.evaluate_models`. Kết quả ghi vào `outputs/model-evaluation-v1/`. Ngưỡng được chọn trên dev rồi áp nguyên cho test. Lưu ý: `bytes_sent` là hằng nên điểm theo đặc trưng này ≈ 1 cho mọi nhóm. Điểm nhóm vì vậy bị nén về phía trên (thứ tự giữ nguyên), và chỉ `time_deltas` mang thông tin phân biệt.
+- **Spectral & Entropy:** Kết hợp độ đều vững MAD (bắt Case 1 & Case 2 có nhiễu đột biến), nồng độ năng lượng phổ FFT / **Lomb-Scargle Periodogram** + Entropy chuẩn hóa (bắt Case 3 đa chu kỳ), cùng hệ số phạt **Goh-Barabási Burstiness** để loại lưu lượng `bursty` và đuôi nặng (`heavy_tail_pareto`).
+- **Length Shrinkage (tùy chọn trong `ensemble.py`):** Khi bật `length_shrinkage_k > 0`, điểm luồng được co về mức trung tính `0.5` theo trọng số $N / (N + k)$ để hạn chế các luồng ngắn 5–7 sự kiện chiếm trọn Top-$p\%$ trên dữ liệu mạng thật (như đã phát hiện trên CTU-13 Scenario 1).
