@@ -1,15 +1,19 @@
-"""NetSpectra-style feature-wise ensemble.
+"""NetSpectra-style feature-wise ensemble with optional modern enhancements.
 
-Per feature: max of the available component scores (state model, TSD).
-Per group: mean over the features that have at least one component score.
+Per feature: ``max`` of the available component scores (state model, TSD, and
+optional modern Spectral/Entropy branch) — matching Eq. (3) of Mahboubi et al.
+(2025).
+Per group: ``mean`` over the features that have at least one component score —
+matching Eq. (4).
 
-Default ``partial_policy`` is ``"fallback"``: a missing component is ignored
-for that feature, and a feature with no component score is left out of the
-mean; a group is skipped only when no component scored any feature.
-``"strict"`` (opt-in) reproduces the old behaviour of skipping the whole
-group when any component is missing on any feature. With strict as the
-default, evaluation-v1 lost all 80 groups: ``bytes_sent`` is constant there,
-so the state models skipped it (zero_variance) and strict dropped the group.
+Modern optional enhancements (opt-in via config so default / paper tests stay
+strictly comparable):
+* ``use_spectral`` (default ``False``): includes the Spectral & Entropy branch
+  when ``spectral_scores`` are supplied.
+* ``length_shrinkage_k`` (default ``0.0``): Empirical Bayes confidence
+  shrinkage toward neutral ``0.5`` for short flows:
+  ``score_shrunk = (N / (N + k)) * score + (k / (N + k)) * 0.5``, preventing
+  5-7 event coincidences from dominating Top-p% threat-hunting queues.
 """
 
 import numbers
@@ -19,6 +23,8 @@ DEFAULT_CONFIG = {
     "state_model": "ct_hmm",
     "features": ["time_deltas", "bytes_sent"],
     "partial_policy": "fallback",
+    "use_spectral": False,
+    "length_shrinkage_k": 0.0,
 }
 
 
@@ -41,6 +47,9 @@ def _ensemble_config(config=None):
         raise ValueError("Ensemble features must be a nonempty list.")
     if any(not isinstance(feature, str) or not feature for feature in merged["features"]):
         raise ValueError("Ensemble feature names must be nonempty strings.")
+    shrink_k = merged["length_shrinkage_k"]
+    if isinstance(shrink_k, bool) or not isinstance(shrink_k, numbers.Real) or shrink_k < 0:
+        raise ValueError("Ensemble length_shrinkage_k must be a nonnegative number.")
     return merged
 
 
@@ -54,24 +63,37 @@ def _feature_score_mapping(record):
     raise ValueError("Model score input must be a dict.")
 
 
-def combine_scores(hidden_state_scores, tsd_scores, config=None):
-    """Combine state-model and TSD scores: max per feature, then mean."""
+def _apply_length_shrinkage(score, event_count, shrinkage_k):
+    if score is None or shrinkage_k <= 0 or not isinstance(event_count, int) or event_count <= 0:
+        return score
+    weight = event_count / (event_count + float(shrinkage_k))
+    return round(weight * float(score) + (1.0 - weight) * 0.5, 6)
+
+
+def combine_scores(hidden_state_scores, tsd_scores, config=None, spectral_scores=None):
+    """Combine state-model, TSD, and optional Spectral scores: max per feature, then mean."""
     settings = _ensemble_config(config)
     state_features = _feature_score_mapping(hidden_state_scores)
     tsd_features = _feature_score_mapping(tsd_scores)
+    include_spectral = spectral_scores is not None
+    spectral_features = _feature_score_mapping(spectral_scores) if include_spectral else {}
 
     feature_scores = {}
     partial_notes = []
     partial_used = False
     for feature in settings["features"]:
-        state_score = state_features.get(feature)
-        tsd_score = tsd_features.get(feature)
+        branch_values = [
+            state_features.get(feature),
+            tsd_features.get(feature),
+        ]
+        if include_spectral:
+            branch_values.append(spectral_features.get(feature))
 
         valid = [
-            score for score in (state_score, tsd_score)
-            if isinstance(score, numbers.Real) and score is not None
+            score for score in branch_values
+            if isinstance(score, numbers.Real) and not isinstance(score, bool)
         ]
-        if state_score is None or tsd_score is None:
+        if len(valid) < len(branch_values):
             if settings["partial_policy"] == "strict":
                 feature_scores[feature] = None
                 partial_notes.append(
@@ -86,11 +108,11 @@ def combine_scores(hidden_state_scores, tsd_scores, config=None):
             else:
                 feature_scores[feature] = None
                 partial_notes.append(
-                    f"{feature}: skipped because both branches are skipped"
+                    f"{feature}: skipped because all branches are skipped"
                 )
             continue
 
-        feature_scores[feature] = round(float(max(state_score, tsd_score)), 6)
+        feature_scores[feature] = round(float(max(valid)), 6)
 
     if any(score is None for score in feature_scores.values()):
         score = None
@@ -126,13 +148,23 @@ def combine_scores(hidden_state_scores, tsd_scores, config=None):
     }
 
 
-def score_flow(flow, hidden_state_scores, tsd_scores, config=None):
+def score_flow(flow, hidden_state_scores, tsd_scores, config=None, spectral_scores=None):
     """Return one ensemble flow record."""
     settings = _ensemble_config(config)
     if not isinstance(flow, dict) or "flow_id" not in flow:
         raise ValueError("Flow is missing flow_id.")
 
-    combined = combine_scores(hidden_state_scores, tsd_scores, settings)
+    combined = combine_scores(
+        hidden_state_scores,
+        tsd_scores,
+        settings,
+        spectral_scores=spectral_scores,
+    )
+    raw_score = combined["score"]
+    adjusted_score = _apply_length_shrinkage(
+        raw_score, flow.get("event_count"), settings["length_shrinkage_k"]
+    )
+    combined["score"] = adjusted_score
     combined.update({
         "flow_id": flow["flow_id"],
         "method": "netspectra_sentinel_ensemble",
@@ -142,22 +174,28 @@ def score_flow(flow, hidden_state_scores, tsd_scores, config=None):
             "state_model": settings["state_model"],
             "features": list(settings["features"]),
             "partial_policy": settings["partial_policy"],
+            "use_spectral": spectral_scores is not None,
+            "length_shrinkage_k": settings["length_shrinkage_k"],
+            "raw_score": raw_score,
         },
     })
     return combined
 
 
-def score_flows(flows, hidden_state_records, tsd_records, config=None):
+def score_flows(flows, hidden_state_records, tsd_records, config=None, spectral_records=None):
     if not isinstance(flows, list):
         raise ValueError("flows must be a list.")
     if len(hidden_state_records) != len(flows) or len(tsd_records) != len(flows):
         raise ValueError("State-model, TSD and flow record counts must match.")
+    if spectral_records is not None and len(spectral_records) != len(flows):
+        raise ValueError("Spectral and flow record counts must match.")
     return [
         score_flow(
             flow,
             hidden_state_records[index],
             tsd_records[index],
             config,
+            spectral_scores=spectral_records[index] if spectral_records is not None else None,
         )
         for index, flow in enumerate(flows)
     ]

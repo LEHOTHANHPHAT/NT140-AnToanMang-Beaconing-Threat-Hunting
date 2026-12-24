@@ -1,0 +1,65 @@
+{
+  "schema_version": "1.0",
+  "scores": [
+    {
+      "flow_id": "sample|192.168.1.10|192.168.1.20|80|tcp",
+      "method": "rita_statistical_baseline",
+      "event_count": 5,
+      "score": 0.768467,
+      "status": "ok",
+      "skip_reason": "",
+      "reason": "",
+      "feature_scores": {
+        "time_deltas": 0.877754,
+        "bytes_sent": 0.65918
+      },
+      "feature_details": {
+        "time_deltas": {
+          "d": 4,
+          "status": "ok",
+          "skip_reason": "",
+          "skewness_score": 0.666667,
+          "mad_score": 0.991597,
+          "smallness_score": 0.975,
+          "median": 59.5,
+          "mad": 0.5
+        },
+        "bytes_sent": {
+          "d": 5,
+          "status": "ok",
+          "skip_reason": "",
+          "skewness_score": 0.0,
+          "mad_score": 0.992188,
+          "smallness_score": 0.985352,
+          "median": 120.0,
+          "mad": 1.0
+        }
+      }
+    },
+    {
+      "flow_id": "sample|192.168.1.11|192.168.1.30|443|tcp",
+      "method": "rita_statistical_baseline",
+      "event_count": 3,
+      "score": null,
+      "status": "skipped",
+      "skip_reason": "fewer_than_5_events",
+      "reason": "fewer_than_5_events",
+      "feature_scores": {
+        "time_deltas": null,
+        "bytes_sent": null
+      },
+      "feature_details": {
+        "time_deltas": {
+          "d": 0,
+          "status": "skipped",
+          "skip_reason": "fewer_than_5_events"
+        },
+        "bytes_sent": {
+          "d": 0,
+          "status": "skipped",
+          "skip_reason": "fewer_than_5_events"
+        }
+      }
+    }
+  ]
+}

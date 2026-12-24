@@ -1,0 +1,10 @@
+﻿scenario,model,flows_evaluated,scored,bot_flows,cc_annotated_flows,features,roc_auc,pr_auc,top20_precision,top20_recall,top20_acc,top20_fpr,top5_precision,top5_recall,top5_fpr,seconds
+7,baseline_cv,251,251,1,0,time_deltas+bytes_sent+total_packets,0.34,0.006,0.0,0.0,0.7928,0.204,0.0,0.0,0.052,0.06
+7,rita,251,251,1,0,time_deltas+bytes_sent+total_packets,0.96,0.0909,0.0196,1.0,0.8008,0.2,0.0769,1.0,0.048,0.14
+7,isolation_forest,251,251,1,0,time_deltas+bytes_sent+total_packets,0.228,0.0052,0.0,0.0,0.7928,0.204,0.0,0.0,0.052,0.1
+7,paper_ensemble,251,251,1,0,time_deltas+bytes_sent+total_packets,0.18,0.0048,0.0,0.0,0.7928,0.204,0.0,0.0,0.052,40.36
+7,tsd,251,251,1,0,time_deltas+bytes_sent+total_packets,0.312,0.0058,0.0,0.0,0.7928,0.204,0.0,0.0,0.052,2.73
+7,spectral,251,251,1,0,time_deltas+bytes_sent+total_packets,0.776,0.0175,0.0,0.0,0.7928,0.204,0.0,0.0,0.052,0.39
+7,ct_hmm,251,251,1,0,time_deltas+bytes_sent+total_packets,0.82,0.0217,0.0196,1.0,0.8008,0.2,0.0,0.0,0.052,85.48
+7,ensemble,251,251,1,0,time_deltas+bytes_sent+total_packets,0.676,0.0122,0.0,0.0,0.7928,0.204,0.0,0.0,0.052,88.61
+7,ensemble_shrunk,251,251,1,0,time_deltas+bytes_sent+total_packets,0.444,0.0071,0.0,0.0,0.7928,0.204,0.0,0.0,0.052,88.61

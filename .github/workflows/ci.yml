@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        python: ['3.10', '3.12']
+        python: ['3.10', '3.12', '3.13']
     steps:
       - uses: actions/checkout@v7
         with:
@@ -30,4 +30,6 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s tests -v
       - name: Run sample pipeline
-        run: python -m src.runner demo
+        run: |
+          python -m src.runner demo
+          python -m src.runner model --name ensemble

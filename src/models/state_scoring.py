@@ -66,11 +66,20 @@ def bic(log_likelihood, n_parameters, d):
     return -2.0 * log_likelihood + n_parameters * math.log(max(d, 1))
 
 
-def dominant_state_score(states, means, variances, d=None, floor=None):
-    """Return (score, details) for a decoded sequence and its emissions."""
+def dominant_state_score(states, means, variances, d=None, floor=None, scoring_mode="regularized"):
+    """Return (score, details) for a decoded sequence and its emissions.
+
+    * ``scoring_mode="regularized"`` (default): ``(n_b / d) * 1 / (1 + CV_b)``
+      penalises high-variance dominant states so random traffic cannot outrank
+      periodic beacons.
+    * ``scoring_mode="paper"``: ``n_b / d`` (Mahboubi et al., 2025, Eq. 1)
+      retained for direct ablation against the original paper.
+    """
     states = np.asarray(states, dtype=np.int64)
     if states.ndim != 1 or states.size == 0:
         raise ValueError("states must be a nonempty 1-D sequence.")
+    if scoring_mode not in ("regularized", "paper"):
+        raise ValueError("scoring_mode must be 'regularized' or 'paper'.")
     d = states.size if d is None else d
     counts = np.bincount(states, minlength=len(means))
     dominant = int(np.argmax(counts))
@@ -85,9 +94,11 @@ def dominant_state_score(states, means, variances, d=None, floor=None):
         # A zero-mean constant (e.g. all-zero deltas) is perfectly regular.
         cv = 0.0 if std <= floor_std * (1 + 1e-9) else math.inf
     regularity = 1.0 / (1.0 + cv)
-    score = round(float(dominance * regularity), 6)
+    raw_score = dominance if scoring_mode == "paper" else dominance * regularity
+    score = round(float(raw_score), 6)
     return score, {
         "dominant_state": dominant,
         "dominance": round(float(dominance), 6),
         "dominant_cv": round(float(cv), 6) if math.isfinite(cv) else None,
+        "scoring_mode": scoring_mode,
     }

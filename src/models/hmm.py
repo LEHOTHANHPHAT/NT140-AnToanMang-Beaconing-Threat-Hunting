@@ -1,11 +1,19 @@
 """Discrete-step Gaussian HMM, feature-wise and separate from CT-HMM.
 
-Score: see src/models/state_scoring.py (dominant-state share weighted by the
-dominant state's emission regularity; higher = more beaconing-like).
+Supports:
+* Multi-state selection up to ``n_states`` (paper Sec. 5.6 evaluates 2..5
+  states): ``"bic"`` (default, 1..n_states), ``"likelihood"`` (2..n_states as
+  in Mahboubi et al., 2025), or ``"fixed"``.
+* Scoring modes: ``"regularized"`` (default, ``(n_b/d) / (1 + CV_b)``) and
+  ``"paper"`` (Eq. 1, ``n_b/d``) for reproducible ablation studies.
+* Configurable feature list (default ``["time_deltas", "bytes_sent"]``,
+  extensible to ``total_packets`` and ``durations``).
 """
 
+import logging
 import math
 import numbers
+import warnings
 from collections import Counter
 
 import numpy as np
@@ -23,13 +31,16 @@ from src.models.state_scoring import (
 
 DEFAULT_CONFIG = {
     "min_events": 5,
-    "n_states": 2,
+    "n_states": 5,
     "n_iter": 100,
     "random_seed": 42,
     "n_init": 3,
-    # "bic": choose 1..n_states by BIC; "fixed": always use n_states.
+    # "bic": choose 1..n_states by BIC; "likelihood": choose 2..n_states by max LL (paper Sec 5.6); "fixed": n_states.
     "state_selection": "bic",
+    "scoring_mode": "regularized",
     "variance_floor_ratio": DEFAULT_VARIANCE_FLOOR_RATIO,
+    "max_observations": 512,
+    "features": ["time_deltas", "bytes_sent"],
 }
 
 
@@ -57,11 +68,15 @@ def _hmm_config(config=None):
         raise ValueError("HMM n_iter must be an integer >= 1.")
     if merged["n_init"] < 1:
         raise ValueError("HMM n_init must be an integer >= 1.")
-    if merged["state_selection"] not in ("bic", "fixed"):
-        raise ValueError("HMM state_selection must be 'bic' or 'fixed'.")
+    if merged["state_selection"] not in ("bic", "fixed", "likelihood"):
+        raise ValueError("HMM state_selection must be 'bic', 'fixed', or 'likelihood'.")
+    if merged["scoring_mode"] not in ("regularized", "paper"):
+        raise ValueError("HMM scoring_mode must be 'regularized' or 'paper'.")
     ratio = merged["variance_floor_ratio"]
     if isinstance(ratio, bool) or not isinstance(ratio, numbers.Real) or ratio <= 0:
         raise ValueError("HMM variance_floor_ratio must be a positive number.")
+    if not isinstance(merged["features"], list) or not merged["features"]:
+        raise ValueError("HMM features must be a nonempty list.")
     return merged
 
 
@@ -95,35 +110,44 @@ def _valid_vector(flow, feature_name):
 def _fit_k_states(observations, k, config, floor):
     """Best of n_init hmmlearn fits with k states (k >= 2)."""
     best = None
-    for init_index in range(config["n_init"]):
-        seed = config["random_seed"] + init_index
-        model = GaussianHMM(
-            n_components=k,
-            covariance_type="diag",
-            n_iter=config["n_iter"],
-            random_state=seed,
-            min_covar=floor,
-        )
-        try:
-            model.fit(observations)
-            likelihood = float(model.score(observations))
-            states = model.predict(observations)
-        except (ValueError, np.linalg.LinAlgError):
-            continue
-        if not np.isfinite(likelihood):
-            continue
-        if best is None or likelihood > best["log_likelihood"]:
-            best = {
-                "states": states,
-                "means": np.asarray(model.means_, dtype=float).reshape(k, -1)[:, 0],
-                "variances": np.maximum(
-                    np.asarray(model.covars_, dtype=float).reshape(k, -1)[:, 0],
-                    floor,
-                ),
-                "log_likelihood": likelihood,
-                "seed": seed,
-                "converged": bool(getattr(model.monitor_, "converged", False)),
-            }
+    hmm_logger = logging.getLogger("hmmlearn")
+    previous_level = hmm_logger.level
+    hmm_logger.setLevel(logging.ERROR)
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", category=DeprecationWarning, module=r"hmmlearn(\.|$)")
+            warnings.filterwarnings("ignore", message="Number of distinct clusters")
+            for init_index in range(config["n_init"]):
+                seed = config["random_seed"] + init_index
+                model = GaussianHMM(
+                    n_components=k,
+                    covariance_type="diag",
+                    n_iter=config["n_iter"],
+                    random_state=seed,
+                    min_covar=floor,
+                )
+                try:
+                    model.fit(observations)
+                    likelihood = float(model.score(observations))
+                    states = model.predict(observations)
+                except (ValueError, np.linalg.LinAlgError):
+                    continue
+                if not np.isfinite(likelihood):
+                    continue
+                if best is None or likelihood > best["log_likelihood"]:
+                    best = {
+                        "states": states,
+                        "means": np.asarray(model.means_, dtype=float).reshape(k, -1)[:, 0],
+                        "variances": np.maximum(
+                            np.asarray(model.covars_, dtype=float).reshape(k, -1)[:, 0],
+                            floor,
+                        ),
+                        "log_likelihood": likelihood,
+                        "seed": seed,
+                        "converged": bool(getattr(model.monitor_, "converged", False)),
+                    }
+    finally:
+        hmm_logger.setLevel(previous_level)
     return best
 
 
@@ -142,12 +166,15 @@ def _fit_feature(values, config, d, feature_name):
         return None, "nonfinite_feature_values", None
 
     floor = variance_floor(values, config["variance_floor_ratio"])
+    # Cap candidate k so every state has enough degrees of freedom.
+    max_feasible_k = max(1, min(config["n_states"], d // 2 if d >= 4 else d))
     if is_degenerate(values, floor):
-        # Zero-variance sequence: strongest beaconing evidence. A single
-        # floored Gaussian state is the exact maximum-likelihood model.
         candidate_states = (1,)
     elif config["state_selection"] == "bic":
-        candidate_states = range(1, min(config["n_states"], d) + 1)
+        candidate_states = range(1, max_feasible_k + 1)
+    elif config["state_selection"] == "likelihood":
+        low = 2 if max_feasible_k >= 2 else 1
+        candidate_states = range(low, max_feasible_k + 1)
     else:
         if d < config["n_states"]:
             return None, f"not_enough_observations_for_{config['n_states']}_states", None
@@ -165,20 +192,30 @@ def _fit_feature(values, config, d, feature_name):
                 continue
         fit["n_states"] = k
         fit["bic"] = bic(fit["log_likelihood"], _n_parameters(k), d)
-        if best is None or fit["bic"] < best["bic"]:
+        if best is None:
+            best = fit
+        elif config["state_selection"] == "likelihood":
+            if fit["log_likelihood"] > best["log_likelihood"]:
+                best = fit
+        elif fit["bic"] < best["bic"]:
             best = fit
 
     if best is None:
         return None, "hmm_fit_failed", None
     score, details = dominant_state_score(
-        best["states"], best["means"], best["variances"], d=d, floor=floor,
+        best["states"],
+        best["means"],
+        best["variances"],
+        d=d,
+        floor=floor,
+        scoring_mode=config["scoring_mode"],
     )
     best["details"] = details
     return score, "", best
 
 
 def score_flow(flow, config=None):
-    """Score one flow using time_deltas and bytes_sent independently."""
+    """Score one flow using configured features independently."""
     if not isinstance(flow, dict):
         raise ValueError("Each flow must be a JSON object.")
     if "flow_id" not in flow:
@@ -190,7 +227,7 @@ def score_flow(flow, config=None):
     skipped_reasons = []
     fitted = []
 
-    for feature_name in ("time_deltas", "bytes_sent"):
+    for feature_name in settings["features"]:
         values, missing_reason = _valid_vector(flow, feature_name)
         if values is None:
             feature_scores[feature_name] = None
@@ -203,6 +240,10 @@ def score_flow(flow, config=None):
             continue
 
         d = len(values)
+        max_obs = settings["max_observations"]
+        if max_obs is not None and d > max_obs:
+            values = values[:max_obs]
+            d = max_obs
         score, skip_reason, fit = _fit_feature(
             values,
             settings,
@@ -251,7 +292,9 @@ def score_flow(flow, config=None):
             "n_iter": settings["n_iter"],
             "n_init": settings["n_init"],
             "state_selection": settings["state_selection"],
+            "scoring_mode": settings["scoring_mode"],
             "variance_floor_ratio": settings["variance_floor_ratio"],
+            "features": list(settings["features"]),
             "configured_seed": settings["random_seed"],
             "seed": seed,
             "converged": converged,

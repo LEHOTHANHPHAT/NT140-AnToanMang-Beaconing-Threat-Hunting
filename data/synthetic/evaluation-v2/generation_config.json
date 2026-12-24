@@ -1,0 +1,27 @@
+{
+  "dataset_id": "synthetic-eval-v2",
+  "events_per_group": 60,
+  "splits": {
+    "dev": {
+      "base_seed": 1000,
+      "groups": 120
+    },
+    "test": {
+      "base_seed": 2000,
+      "groups": 120
+    }
+  },
+  "patterns": {
+    "positive": [
+      "regular",
+      "jitter_30",
+      "noisy_periodic",
+      "multi_periodic"
+    ],
+    "negative": [
+      "random_arrivals",
+      "bursty",
+      "heavy_tail_pareto"
+    ]
+  }
+}
